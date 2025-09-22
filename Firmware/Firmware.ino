@@ -401,7 +401,7 @@ void loop() {
   if (currentMillis - lastConsuptionCheck >= 500) {
     lastConsuptionCheck = currentMillis;
 
-    if (AlarmConsuption && PrecAlarmConsuption && useCurrent = 1) {
+    if (AlarmConsuption && PrecAlarmConsuption && useCurrent == 1) {
       if (wifiConnected && client.connected())
       {
         sprintf(TempString, "{\"wind\": %u , \"state\": \"ABNORMAL CONSUPTION %ld\"}", tickCount, ActualCurrent);
