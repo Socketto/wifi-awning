@@ -14,6 +14,8 @@ const char* timezone = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = 3600;
 const int daylightOffset_sec = 3600;
+bool readingDOWN = false;
+bool readingUP = false;
 
 #ifndef TestBoard
 // --- WiFi & MQTT Configuration ---
@@ -68,6 +70,9 @@ enum LearningState {
   LEARNING_WAIT_OPEN_INIT,
   LEARNING_WAIT_CLOSE,
   LEARNING_WAIT_OPEN,
+  LEARNING2_INIT,
+  REQUEST_RISE_UP_TOTAL_STATUS,
+  LEARNING_CLOSE_MANUAL,
   LEARNING_DONE = 255
 };
 LearningState LearningStateMachine = LEARNING_IDLE;
@@ -202,6 +207,8 @@ void callback(char *topic, byte *message, unsigned int length) {
     useCurrent = 1;
     prefs.end();
     startLearning();
+  }if (msg == "learn2") {
+    startLearning2();
   } else if (msg == "endday") {
     windAlarmActive = true;
     alarmStartTime = currentMillis;
@@ -394,7 +401,7 @@ void loop() {
   if (currentMillis - lastConsuptionCheck >= 500) {
     lastConsuptionCheck = currentMillis;
 
-    if (AlarmConsuption && PrecAlarmConsuption) {
+    if (AlarmConsuption && PrecAlarmConsuption && useCurrent = 1) {
       if (wifiConnected && client.connected())
       {
         sprintf(TempString, "{\"wind\": %u , \"state\": \"ABNORMAL CONSUPTION %ld\"}", tickCount, ActualCurrent);
@@ -585,6 +592,86 @@ void loop() {
           raiseAwning();
         }
         break;
+      //manual learn  
+      case LEARNING2_INIT:
+        LASTopenDuration = openDuration;
+        LASTcloseDuration = closeDuration;
+        learnTimer = currentMillis;
+        LearningStateMachine = REQUEST_RISE_UP_TOTAL_STATUS;
+        client.publish(mqtt_topic_learn, "REQUEST_RISE_UP_TOTAL_STATUS");
+        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: REQUEST_RISE_UP_TOTAL_STATUS\"}");
+        client.publish(mqtt_topic_log, TempString);
+        break;
+      case REQUEST_RISE_UP_TOTAL_STATUS:
+          // --- Button debounce logic ---
+        readingUP = digitalRead(PIN_UP);
+        if (readingUP != lastButtonStateUP) {
+          lastDebounceTimeUP = currentMillis;
+        }
+        if ((currentMillis - lastDebounceTimeUP) > DEBOUNCE_DELAY) {
+          if (readingUP == LOW && !windAlarmActive) {
+            movingToTarget = false;
+            raiseAwning();
+          }
+        }
+        lastButtonStateUP = readingUP;
+
+        readingDOWN = digitalRead(PIN_DOWN);
+        if (readingDOWN != lastButtonStateDOWN) {
+          lastDebounceTimeDOWN = currentMillis;
+        }
+        if ((currentMillis - lastDebounceTimeDOWN) > DEBOUNCE_DELAY) {
+          if (readingDOWN == LOW && !windAlarmActive) {
+            movingToTarget = false;
+            lowerAwning();
+          }
+        }
+        lastButtonStateDOWN = readingDOWN;
+        if(lastButtonStateDOWN)
+        {  
+            closeDuration = currentMillis;
+            LearningStateMachine = LEARNING_CLOSE_MANUAL;
+            client.publish(mqtt_topic_learn, "LEARNING_CLOSE_MANUAL");
+            sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_CLOSE_MANUAL\"}");
+            client.publish(mqtt_topic_log, TempString);
+        }
+        if (readingUP == HIGH && readingDOWN == HIGH && !raisingInProgress && !movingToTarget) {
+          stopAwning();
+        }
+        break;
+      case LEARNING_CLOSE_MANUAL:
+        readingDOWN = digitalRead(PIN_DOWN);
+        if (readingDOWN != lastButtonStateDOWN) {
+          lastDebounceTimeDOWN = currentMillis;
+        }
+        if ((currentMillis - lastDebounceTimeDOWN) > DEBOUNCE_DELAY) {
+          if (readingDOWN == LOW && !windAlarmActive) {
+            movingToTarget = false;
+            lowerAwning();
+          }
+        }
+        lastButtonStateDOWN = readingDOWN;
+        if(!lastButtonStateDOWN)
+        {  
+            stopAwning();
+            closeDuration = currentMillis - closeDuration;
+            openDuration = closeDuration;
+            CURRENT_THRESHOLD = 0;
+            currentNormal = 0;
+            currentRun = 0;
+            LearningStateMachine = LEARNING_DONE;
+            client.publish(mqtt_topic_learn, "LEARNING_DONE");
+            sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_DONE\"}");
+            client.publish(mqtt_topic_log, TempString);
+            actualPositionTime = openDuration;
+            prefs.begin("awn", false);
+            prefs.putULong("openTime", openDuration);
+            prefs.putULong("closeTime", closeDuration);
+            prefs.putULong("CURRENT_THRESHOLD", CURRENT_THRESHOLD);
+            prefs.putULong("currentNormal", currentNormal);
+            prefs.putULong("currentRun", currentRun);
+            prefs.end();
+        }
       default:
         LearningStateMachine = LEARNING_IDLE;
         break;
@@ -706,7 +793,7 @@ void loop() {
   }
 
   // --- Button debounce logic ---
-  bool readingUP = digitalRead(PIN_UP);
+  readingUP = digitalRead(PIN_UP);
   if (readingUP != lastButtonStateUP) {
     lastDebounceTimeUP = currentMillis;
   }
@@ -718,7 +805,7 @@ void loop() {
   }
   lastButtonStateUP = readingUP;
 
-  bool readingDOWN = digitalRead(PIN_DOWN);
+  readingDOWN = digitalRead(PIN_DOWN);
   if (readingDOWN != lastButtonStateDOWN) {
     lastDebounceTimeDOWN = currentMillis;
   }
@@ -794,6 +881,9 @@ void retractAwningDueToAlarm() {
 
 void startLearning() {
   LearningStateMachine = LEARNING_INIT;
+}
+void startLearning2() {
+  LearningStateMachine = LEARNING2_INIT;
 }
 
 void moveToPercentage(float percent) {
