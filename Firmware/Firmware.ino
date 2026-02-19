@@ -451,6 +451,7 @@ void loop() {
     UpdateState = false;
     if (wifiConnected && client.connected()) {
       lastwindMQTTCheck = currentMillis;
+	  /*do not change this message! "{\"wind\": %u , \"WiFi_signal\" : %u, \"position\" : %u}"*/
       sprintf(TempString, "{\"wind\": %u , \"WiFi_signal\" : %u, \"position\" : %u}", MAXtickCount, rssi_to_percentage(WiFi.RSSI()),(unsigned int)((float)((float)actualPositionTime/(float)openDuration) * 100));
       client.publish(mqtt_topic_state, TempString);
       sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"wind: %u , WiFi_signal : %u, position : %u\"}", MAXtickCount, rssi_to_percentage(WiFi.RSSI()),(unsigned int)((float)((float)actualPositionTime/(float)openDuration) * 100));
