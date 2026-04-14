@@ -155,6 +155,10 @@ const int AUTO_CLOSE_MINUTE = 30;
 unsigned long previousMillis = 0;
 bool millisOverflowed = false;
 
+
+// Critical section spinlock for ISR protection
+portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
+
 void IRAM_ATTR windSensorISR() {
   unsigned long currentTime = millis();
   if (currentTime - lastInterruptTime > 10) {  // 10ms debounce
@@ -164,9 +168,6 @@ void IRAM_ATTR windSensorISR() {
     portEXIT_CRITICAL_ISR(&timerMux);
   }
 }
-
-// Critical section spinlock for ISR protection
-portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
 
 bool first_read_time = true;
 // Safe millis() overflow detection and handling
@@ -201,7 +202,7 @@ void CheckLocalTime() {
       if (client.connected()) client.publish(mqtt_topic_log, TempString);
     }
   }
-  Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
+  //Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
 }
 
 bool devicePresent(byte address) {
@@ -438,6 +439,7 @@ bool isCurrentZero() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.println("BOOT OK");
   // Inizializza watchdog software a 30 secondi  // Configurazione watchdog software a 30 secondi
   esp_task_wdt_config_t twdt_config = {
       .timeout_ms = 30000,   // timeout in millisecondi
@@ -1049,6 +1051,7 @@ void raiseAwning() {
     }
   }
   digitalWrite(RELAY_DIRECTION, LOW);  // Direction: UP
+  delay(50);
   // Remove blocking delay - relay settling happens naturally
   digitalWrite(RELAY_POWER, HIGH);     // Power ON
   
@@ -1073,6 +1076,7 @@ void lowerAwning() {
     lcd.print("DOWN...      ");
   }
   digitalWrite(RELAY_DIRECTION, HIGH);  // Direction: DOWN
+  delay(50);
   // Remove blocking delay - relay settling happens naturally
   digitalWrite(RELAY_POWER, HIGH);  // Power ON
   
