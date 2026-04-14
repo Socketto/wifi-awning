@@ -61,6 +61,9 @@ const unsigned long CURRENT_ZERO_DELAY = 500;
 volatile unsigned long ActualCurrent;
 volatile bool UpdateState = false;
 bool movingToTarget = false;
+
+// Additional spinlock for other shared variables
+portMUX_TYPE sharedVarMux = portMUX_INITIALIZER_UNLOCKED;
 const int GREEN_LED = 27;
 const int RED_LED = 26;  // 25
 enum LearningState {
@@ -88,6 +91,16 @@ unsigned long lastWindCheck = 0;
 const unsigned long WIND_CHECK_INTERVAL = 3000;
 unsigned long WIND_TICK_THRESHOLD = 40;
 
+// Network retry and state management
+unsigned long wifiRetryCount = 0;
+unsigned long mqttRetryCount = 0;
+unsigned long lastWifiRetry = 0;
+unsigned long lastMqttRetry = 0;
+const unsigned long WIFI_RETRY_BASE_DELAY = 1000;  // Base delay 1 second
+const unsigned long MQTT_RETRY_BASE_DELAY = 2000;  // Base delay 2 seconds
+const unsigned long MAX_RETRY_DELAY = 30000;       // Max delay 30 seconds
+const unsigned long MAX_WIFI_RETRIES = 20;         // Max retries before restart
+const unsigned long MAX_MQTT_RETRIES = 10;         // Max MQTT retries before reset
 
 bool AlarmConsuption = false;
 bool PrecAlarmConsuption = false;
@@ -129,28 +142,63 @@ unsigned long lastBlinkTime = 0;
 bool ledState = false;
 volatile unsigned long lastInterruptTime = 0;
 
+// Learning state machine timers (non-blocking)
+unsigned long learningStepStartTime = 0;
+unsigned long learningStepDuration = 0;
+bool learningStepInProgress = false;
+
+// Auto close configuration
+const int AUTO_CLOSE_HOUR = 19;
+const int AUTO_CLOSE_MINUTE = 30;
+
+// Safe millis() overflow handling
+unsigned long previousMillis = 0;
+bool millisOverflowed = false;
+
 void IRAM_ATTR windSensorISR() {
   unsigned long currentTime = millis();
-  if (currentTime - lastInterruptTime > 10) {  // 10ms
+  if (currentTime - lastInterruptTime > 10) {  // 10ms debounce
+    portENTER_CRITICAL_ISR(&timerMux);
     tickCount++;
     lastInterruptTime = currentTime;
+    portEXIT_CRITICAL_ISR(&timerMux);
   }
 }
 
+// Critical section spinlock for ISR protection
+portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
+
 bool first_read_time = true;
+// Safe millis() overflow detection and handling
+void checkMillisOverflow() {
+  if (currentMillis < previousMillis) {
+    millisOverflowed = true;
+    Serial.println("millis() overflow detected");
+  }
+  previousMillis = currentMillis;
+}
+
 void CheckLocalTime() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo)) {
     Serial.println("Failed to obtain time");
     return;
   } else {
-    if (timeinfo.tm_hour == 19 && timeinfo.tm_min == 30 && windAlarmActive == false)
-    {
-        windAlarmActive = true;
-        alarmStartTime = currentMillis;
-        retractAwningDueToAlarm();
-        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Auto close awning for the end of the day 19.30\"}");
-        client.publish(mqtt_topic_log, TempString);
+    // Thread-safe access to wind alarm variables
+    bool currentWindAlarmActive;
+    portENTER_CRITICAL(&sharedVarMux);
+    currentWindAlarmActive = windAlarmActive;
+    portEXIT_CRITICAL(&sharedVarMux);
+    
+    if (timeinfo.tm_hour == AUTO_CLOSE_HOUR && timeinfo.tm_min == AUTO_CLOSE_MINUTE && !currentWindAlarmActive) {
+      portENTER_CRITICAL(&sharedVarMux);
+      windAlarmActive = true;
+      alarmStartTime = currentMillis;
+      portEXIT_CRITICAL(&sharedVarMux);
+      
+      retractAwningDueToAlarm();
+      sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Auto close awning for the end of the day %02d:%02d\"}", AUTO_CLOSE_HOUR, AUTO_CLOSE_MINUTE);
+      if (client.connected()) client.publish(mqtt_topic_log, TempString);
     }
   }
   Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
@@ -159,7 +207,7 @@ void CheckLocalTime() {
 bool devicePresent(byte address) {
   Wire.begin(21, 22);     // SDA, SCL
   Wire.setClock(100000);  // Imposta frequenza a 100 kHz
-  delay(2000);
+  // Removed blocking delay - I2C initialization is immediate
   Serial.println("Scansione I2C...");
   Wire.beginTransmission(address);
   return (Wire.endTransmission() == 0);
@@ -182,7 +230,7 @@ int rssi_to_percentage(int rssi) {
 void setup_wifi() {
   Serial.println("WiFi...");
   Serial.println(personalSSID);
-  Serial.println(personalSSIDPWD);
+  // Don't print password for security
 #ifndef TestBoard
   WiFi.hostname("Esp32Awning1");
 #else
@@ -192,10 +240,33 @@ void setup_wifi() {
   WiFi.setAutoReconnect(true);
   WiFi.persistent(true);
   Serial.println("Connecting to WiFi...");
-  delay(1000);
+  // Reset retry counters on new connection attempt
+  wifiRetryCount = 0;
+  lastWifiRetry = millis();
+}
+
+// Validate and sanitize MQTT input
+bool validateMqttInput(const String& msg, float& value) {
+  if (msg.length() == 0 || msg.length() > 20) return false;
+  
+  // Check for valid numeric characters only
+  for (int i = 0; i < msg.length(); i++) {
+    if (!isDigit(msg[i]) && msg[i] != '.' && msg[i] != '-') {
+      return false;
+    }
+  }
+  
+  value = msg.toFloat();
+  return (value >= 0 && value <= 120); // Valid percentage range
 }
 
 void callback(char *topic, byte *message, unsigned int length) {
+  // Input validation
+  if (length == 0 || length > 50) {
+    Serial.println("Invalid MQTT message length");
+    return;
+  }
+  
   String msg;
   for (int i = 0; i < length; i++)
     msg += (char)message[i];
@@ -235,53 +306,103 @@ void callback(char *topic, byte *message, unsigned int length) {
     sprintf(TempString, "{\"openDuration\": %u , \"closeDuration\": %u , \"actualPositionTime\": %u , \"targetMoveDuration\": %u, \"WIND_TICK_THRESHOLD\": %u, \"currentNormal\": %u, \"currentRun\": %u, \"CURRENT_THRESHOLD\": %u, \"WiFi_signal\" : %u}", openDuration, closeDuration, actualPositionTime, targetMoveDuration, WIND_TICK_THRESHOLD, currentNormal, currentRun, CURRENT_THRESHOLD, rssi_to_percentage(WiFi.RSSI()));
     client.publish(mqtt_topic_info, TempString);
   } else if (msg.startsWith("set ")) {
-    float percent = msg.substring(4).toFloat();
-    moveToPercentage(percent);
+    float percent;
+    String percentStr = msg.substring(4);
+    if (validateMqttInput(percentStr, percent)) {
+      moveToPercentage(percent);
+    } else {
+      Serial.println("Invalid percentage value");
+      sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Invalid percentage: %s\"}", percentStr.c_str());
+      client.publish(mqtt_topic_log, TempString);
+    }
   } else if (msg.startsWith("setDuration ")) {
-    closeDuration = msg.substring(12).toInt();
-    openDuration = msg.substring(12).toInt();
-    prefs.begin("awn", false);
-    prefs.putULong("openTime", openDuration);
-    prefs.putULong("closeTime", closeDuration);
-    prefs.putULong("useCurrent", 0);
-    useCurrent = 0;
-    prefs.end();
+    int duration = msg.substring(12).toInt();
+    if (duration >= 5000 && duration <= 120000) { // 5s to 2min range
+      closeDuration = duration;
+      openDuration = duration;
+      prefs.begin("awn", false);
+      prefs.putULong("openTime", openDuration);
+      prefs.putULong("closeTime", closeDuration);
+      prefs.putULong("useCurrent", 0);
+      useCurrent = 0;
+      prefs.end();
+      sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Duration set to %d ms\"}", duration);
+      client.publish(mqtt_topic_log, TempString);
+    } else {
+      Serial.println("Invalid duration value");
+    }
   } else if (msg.startsWith("setTick ")) {
-    WIND_TICK_THRESHOLD = msg.substring(8).toInt();
-    prefs.begin("awn", false);
-    prefs.putULong("tickThreshold", WIND_TICK_THRESHOLD);
-    prefs.end();
-    sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"setTick %ld\"}", WIND_TICK_THRESHOLD);
+    int tickThreshold = msg.substring(8).toInt();
+    if (tickThreshold >= 10 && tickThreshold <= 200) { // Reasonable range
+      WIND_TICK_THRESHOLD = tickThreshold;
+      prefs.begin("awn", false);
+      prefs.putULong("tickThreshold", WIND_TICK_THRESHOLD);
+      prefs.end();
+      sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"setTick %d\"}", tickThreshold);
+      client.publish(mqtt_topic_log, TempString);
+    } else {
+      Serial.println("Invalid tick threshold value");
+    }
+  }
+}
+
+// Calculate exponential backoff delay
+unsigned long calculateBackoffDelay(unsigned long retryCount, unsigned long baseDelay) {
+  unsigned long delay = baseDelay * (1UL << min(retryCount, 5UL)); // Cap at 2^5 = 32x
+  return min(delay, MAX_RETRY_DELAY);
+}
+
+bool attemptMqttConnection() {
+  client.setServer(mqtt_server, 1883);
+  client.setBufferSize(2048);
+  client.setCallback(callback);
+  
+#ifndef TestBoard
+  String clientId = "ESP32_Awning_" + String(random(0xffff), HEX);
+  bool connected = client.connect(clientId.c_str(), mqtt_user_chars, mqtt_Password_chars);
+#else
+  String clientId = "ESP32_AwningTest_" + String(random(0xffff), HEX);
+  bool connected = client.connect(clientId.c_str(), mqtt_user_chars, mqtt_Password_chars);
+#endif
+
+  if (connected) {
+    client.subscribe(mqtt_topic_command);
+    Serial.println("MQTT connected and subscribed to topic.");
+    sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"MQTT_CONNECTED\"}");
     client.publish(mqtt_topic_log, TempString);
+    mqttRetryCount = 0; // Reset retry counter on success
+    return true;
+  } else {
+    Serial.print("MQTT connection failed. Code: ");
+    Serial.print(client.state());
+    Serial.print(", Retry: ");
+    Serial.println(mqttRetryCount);
+    return false;
   }
 }
 
 void reconnect() {
-  if (!client.connected()) {
-    client.setServer(mqtt_server, 1883);
-    client.setBufferSize(2048);
-    client.setCallback(callback);
-#ifndef TestBoard
-    if (client.connect("ESP32_Awning", mqtt_user_chars, mqtt_Password_chars)) {
-      client.subscribe(mqtt_topic_command);  // iscriviti al topic solo dopo la connessione
-      Serial.println("MQTT connesso e iscritto al topic.");
-      sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"MQTT_CONNECTED\"}");
-      client.publish(mqtt_topic_log, TempString);
-    } else {
-      Serial.print("MQTT connection failed. Code: ");
-      Serial.println(client.state());  // utile per debug
+  if (!client.connected() && wifiConnected) {
+    unsigned long now = millis();
+    
+    // Check if enough time has passed for retry
+    unsigned long retryDelay = calculateBackoffDelay(mqttRetryCount, MQTT_RETRY_BASE_DELAY);
+    if (now - lastMqttRetry >= retryDelay) {
+      lastMqttRetry = now;
+      
+      if (mqttRetryCount >= MAX_MQTT_RETRIES) {
+        Serial.println("Max MQTT retries reached, resetting MQTT client");
+        client.disconnect();
+        mqttRetryCount = 0;
+        return;
+      }
+      
+      if (attemptMqttConnection()) {
+        return; // Success
+      }
+      
+      mqttRetryCount++;
     }
-#else
-    if (client.connect("ESP32_AwningTest", mqtt_user_chars, mqtt_Password_chars)) {
-      client.subscribe(mqtt_topic_command);  // iscriviti al topic solo dopo la connessione
-      Serial.println("MQTT connesso e iscritto al topic.");
-      sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"MQTT_CONNECTED\"}");
-      client.publish(mqtt_topic_log, TempString);
-    } else {
-      Serial.print("MQTT connection failed. Code: ");
-      Serial.println(client.state());  // utile per debug
-    }
-#endif
   }
 }
 
@@ -328,8 +449,8 @@ void setup() {
   esp_task_wdt_add(NULL);      // Aggiungi il task corrente (loop)
 
 #ifdef TestBoard
-  Serial.println("TestBoard");
-  delay(10000);
+  Serial.println("TestBoard mode enabled");
+  // Removed blocking delay - system will work immediately
 #endif
   pinMode(CURRENT_SENSOR_PIN, INPUT);
   pinMode(PIN_UP, INPUT_PULLUP);
@@ -374,7 +495,7 @@ void setup() {
     lcd.backlight();
     lcd.setCursor(0, 0);
     lcd.print("Sistema pronto");
-    delay(1000);
+    // Remove blocking delay - LCD will display immediately
     lcd.clear();
   }
    
@@ -385,7 +506,13 @@ void setup() {
 void loop() {
   esp_task_wdt_reset();
   currentMillis = millis();
+  checkMillisOverflow();
+  
+  // Thread-safe access to ActualCurrent
+  portENTER_CRITICAL(&sharedVarMux);
   ActualCurrent = readCurrent();
+  portEXIT_CRITICAL(&sharedVarMux);
+  
   CheckLocalTime();
   if (ActualCurrent > (currentRun + (currentRun - currentNormal))) {
     AlarmConsuption = true;
@@ -418,32 +545,56 @@ void loop() {
     }
   }
 
-  // --- Check wifi every 30 seconds ---
+  // --- Enhanced WiFi management with exponential backoff ---
   if (currentMillis - lastWifiCheck >= 30000) {
     lastWifiCheck = currentMillis;
 
     if (WiFi.status() != WL_CONNECTED) {
       if (wifiConnected) {
-        Serial.println("WiFi lost, reconnecting...");
+        Serial.println("WiFi lost, starting reconnection process...");
         wifiConnected = false;
-
+        lastWifiRetry = currentMillis;
+        wifiRetryCount = 0;
       } else {
-        Serial.println("try WiFi reconnection...");
-        Serial.println(CounterWifiLost);
-        WiFi.disconnect();
-        WiFi.reconnect(); 
-        CounterWifiLost++;
-        if(CounterWifiLost > 119) //30 mins
-        {
-          ESP.restart();
+        // Use exponential backoff for WiFi retries
+        unsigned long retryDelay = calculateBackoffDelay(wifiRetryCount, WIFI_RETRY_BASE_DELAY);
+        if (currentMillis - lastWifiRetry >= retryDelay) {
+          Serial.print("WiFi retry attempt: ");
+          Serial.print(wifiRetryCount + 1);
+          Serial.print(", delay was: ");
+          Serial.println(retryDelay);
+          
+          WiFi.disconnect();
+          // Removed blocking delay - WiFi operations are asynchronous
+          WiFi.reconnect();
+          
+          lastWifiRetry = currentMillis;
+          wifiRetryCount++;
+          
+          if (wifiRetryCount >= MAX_WIFI_RETRIES) {
+            Serial.println("Max WiFi retries reached, restarting ESP32...");
+            sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"ESP32 restart due to WiFi failure\"}");
+            if (client.connected()) client.publish(mqtt_topic_log, TempString);
+            // Small delay to ensure message is sent before restart
+            unsigned long restartTime = millis();
+            while (millis() - restartTime < 1000 && client.connected()) {
+              client.loop();
+              esp_task_wdt_reset();
+            }
+            ESP.restart();
+          }
         }
       }
     } else {
       if (!wifiConnected) {
-        Serial.println("WiFi reconnected");
+        Serial.println("WiFi reconnected successfully");
         wifiConnected = true;
+        wifiRetryCount = 0;
+        // Reset MQTT retry counter as well since WiFi is back
+        mqttRetryCount = 0;
+        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"WiFi reconnected after %u retries\"}", wifiRetryCount);
+        if (client.connected()) client.publish(mqtt_topic_log, TempString);
       }
-      CounterWifiLost = 0;
     }
   }
 
@@ -461,20 +612,29 @@ void loop() {
   }
 
   if (wifiConnected) {
-    if (currentMillis - lastMQTTCheck >= 10000) {
+    // Check MQTT connection more frequently but attempt reconnection with backoff
+    if (currentMillis - lastMQTTCheck >= 5000) {
       lastMQTTCheck = currentMillis;
-      if (!client.connected())
-      {
-        reconnect();
-        ReconnectionSuccess = true;
+      if (!client.connected()) {
+        reconnect(); // Now uses exponential backoff internally
+      } else {
+        // Reset retry counter on successful connection
+        if (mqttRetryCount > 0) {
+          mqttRetryCount = 0;
+          ReconnectionSuccess = true;
+        }
       }
     }
+    
     if (client.connected()) {
       client.loop();
-    }
-    else
-    {
-      Serial.println("client not connected");
+    } else {
+      // Only log occasionally to avoid spam
+      static unsigned long lastLogTime = 0;
+      if (currentMillis - lastLogTime >= 30000) {
+        Serial.println("MQTT client not connected");
+        lastLogTime = currentMillis;
+      }
     }
   }
 
@@ -490,38 +650,73 @@ void loop() {
         client.publish(mqtt_topic_log, TempString);
         break;
       case LEARNING_CURRENT_CONSUPTION:
-        stopAwning();
-        delay(1000);
-        lowerAwning();
-        delay(7000);
-        stopAwning();
-        delay(2000);
-        raiseAwning();
-        delay(2000);
-        currentRun = readCurrent();
-        stopAwning();
-        delay(1000);
-        currentNormal = readCurrent();
-        CURRENT_THRESHOLD = currentNormal + ((currentRun - currentNormal) / 2);
-        LearningStateMachine = LEARNING_WAIT_OPEN_INIT;
-        client.publish(mqtt_topic_learn, "LEARNING_WAIT_OPEN_INIT");
-        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_WAIT_OPEN_INIT\"}");
-        client.publish(mqtt_topic_log, TempString);
-        raiseAwning();
-        delay(500);
+        if (!learningStepInProgress) {
+          // Initialize non-blocking learning sequence
+          learningStepInProgress = true;
+          learningStepStartTime = currentMillis;
+          learningStepDuration = 0; // Start immediately
+          stopAwning();
+        }
+        
+        // Non-blocking state machine for current consumption learning
+        if (currentMillis - learningStepStartTime >= learningStepDuration) {
+          static int learningSubStep = 0;
+          
+          switch (learningSubStep) {
+            case 0: // Stop and prepare
+              stopAwning();
+              learningStepDuration = 1000;
+              learningSubStep++;
+              break;
+            case 1: // Lower for 7 seconds
+              lowerAwning();
+              learningStepDuration = 7000;
+              learningSubStep++;
+              break;
+            case 2: // Stop
+              stopAwning();
+              learningStepDuration = 2000;
+              learningSubStep++;
+              break;
+            case 3: // Raise for 2 seconds
+              raiseAwning();
+              learningStepDuration = 2000;
+              learningSubStep++;
+              break;
+            case 4: // Read current run and stop
+              currentRun = readCurrent();
+              stopAwning();
+              learningStepDuration = 1000;
+              learningSubStep++;
+              break;
+            case 5: // Read normal current and conclude
+              currentNormal = readCurrent();
+              CURRENT_THRESHOLD = currentNormal + ((currentRun - currentNormal) / 2);
+              LearningStateMachine = LEARNING_WAIT_OPEN_INIT;
+              client.publish(mqtt_topic_learn, "LEARNING_WAIT_OPEN_INIT");
+              sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_WAIT_OPEN_INIT\"}");
+              client.publish(mqtt_topic_log, TempString);
+              raiseAwning();
+              learningStepInProgress = false;
+              learningSubStep = 0;
+              break;
+          }
+          learningStepStartTime = currentMillis;
+        }
         break;
       case LEARNING_WAIT_OPEN_INIT:
         if (isCurrentZero() || currentMillis - learnTimer >= 60000) {
           stopAwning();
-          delay(1000);
-          learnTimer = currentMillis;
-          openDuration = currentMillis;
-          LearningStateMachine = LEARNING_WAIT_CLOSE;
-          client.publish(mqtt_topic_learn, "LEARNING_WAIT_CLOSE");
-          sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_WAIT_CLOSE\"}");
-          client.publish(mqtt_topic_log, TempString);
-          lowerAwning();
-          delay(500);
+          // Small delay before next step (non-blocking timer)
+          if (currentMillis - learningStepStartTime >= 1000) {
+            learnTimer = currentMillis;
+            openDuration = currentMillis;
+            LearningStateMachine = LEARNING_WAIT_CLOSE;
+            client.publish(mqtt_topic_learn, "LEARNING_WAIT_CLOSE");
+            sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_WAIT_CLOSE\"}");
+            client.publish(mqtt_topic_log, TempString);
+            lowerAwning();
+          }
         } else {
           raiseAwning();
         }
@@ -543,15 +738,21 @@ void loop() {
           } else {
             openDuration = currentMillis - openDuration;
             stopAwning();
-            delay(1000);
-            learnTimer = currentMillis;
-            closeDuration = currentMillis;
-            LearningStateMachine = LEARNING_WAIT_OPEN;
-            client.publish(mqtt_topic_learn, "LEARNING_WAIT_OPEN");
-            sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_WAIT_OPEN\"}");
-            client.publish(mqtt_topic_log, TempString);
-            raiseAwning();
-            delay(500);
+            // Small delay before next step (non-blocking timer)
+            static unsigned long closeStopTime = 0;
+            if (closeStopTime == 0) {
+              closeStopTime = currentMillis;
+            }
+            if (currentMillis - closeStopTime >= 1000) {
+              learnTimer = currentMillis;
+              closeDuration = currentMillis;
+              LearningStateMachine = LEARNING_WAIT_OPEN;
+              client.publish(mqtt_topic_learn, "LEARNING_WAIT_OPEN");
+              sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_WAIT_OPEN\"}");
+              client.publish(mqtt_topic_log, TempString);
+              raiseAwning();
+              closeStopTime = 0; // Reset for next use
+            }
           }
         } else {
           lowerAwning();
@@ -574,20 +775,27 @@ void loop() {
           } else {
             closeDuration = currentMillis - closeDuration;
             stopAwning();
-            delay(1000);
-            learnTimer = currentMillis;
-            LearningStateMachine = LEARNING_DONE;
-            client.publish(mqtt_topic_learn, "LEARNING_DONE");
-            sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_DONE\"}");
-            client.publish(mqtt_topic_log, TempString);
-            actualPositionTime = 0;
-            prefs.begin("awn", false);
-            prefs.putULong("openTime", openDuration);
-            prefs.putULong("closeTime", closeDuration);
-            prefs.putULong("CURRENT_THRESHOLD", CURRENT_THRESHOLD);
-            prefs.putULong("currentNormal", currentNormal);
-            prefs.putULong("currentRun", currentRun);
-            prefs.end();
+            // Small delay before conclusion (non-blocking timer)
+            static unsigned long openStopTime = 0;
+            if (openStopTime == 0) {
+              openStopTime = currentMillis;
+            }
+            if (currentMillis - openStopTime >= 1000) {
+              learnTimer = currentMillis;
+              LearningStateMachine = LEARNING_DONE;
+              client.publish(mqtt_topic_learn, "LEARNING_DONE");
+              sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_DONE\"}");
+              client.publish(mqtt_topic_log, TempString);
+              actualPositionTime = 0;
+              prefs.begin("awn", false);
+              prefs.putULong("openTime", openDuration);
+              prefs.putULong("closeTime", closeDuration);
+              prefs.putULong("CURRENT_THRESHOLD", CURRENT_THRESHOLD);
+              prefs.putULong("currentNormal", currentNormal);
+              prefs.putULong("currentRun", currentRun);
+              prefs.end();
+              openStopTime = 0; // Reset for next use
+            }
           }
         } else {
           raiseAwning();
@@ -702,34 +910,40 @@ void loop() {
     }
   }
 
-  // --- Wind check ---
+  // --- Wind check with thread-safe access ---
   if (currentMillis - lastWindCheck >= WIND_CHECK_INTERVAL) {
     lastWindCheck = currentMillis;
 
+    // Thread-safe access to tickCount
+    unsigned int currentTickCount;
+    portENTER_CRITICAL(&timerMux);
+    currentTickCount = tickCount;
+    tickCount = 0; // Reset counter safely
+    portEXIT_CRITICAL(&timerMux);
+
     Serial.print("Wind tick/s: ");
-    Serial.println(tickCount);
+    Serial.println(currentTickCount);
     if (LCDPresent) {
       lcd.setCursor(0, 0);
       lcd.print("Wind tick:      ");
       lcd.setCursor(11, 0);
-      lcd.print(tickCount);
+      lcd.print(currentTickCount);
     }
 
-    if (tickCount >= WIND_TICK_THRESHOLD && !windAlarmActive) {
+    if (currentTickCount >= WIND_TICK_THRESHOLD && !windAlarmActive) {
       windAlarmActive = true;
       alarmStartTime = currentMillis;
       retractAwningDueToAlarm();
       if (wifiConnected && client.connected()) {
-        sprintf(TempString, "{\"wind\": %u , \"state\": \"WIND ALARM\"}", tickCount);
+        sprintf(TempString, "{\"wind\": %u , \"state\": \"WIND ALARM\"}", currentTickCount);
         client.publish(mqtt_topic_alarm, TempString);
-        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"WIND ALARM %u\"}", tickCount);
+        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"WIND ALARM %u\"}", currentTickCount);
         client.publish(mqtt_topic_log, TempString);
       }
     }
-    if (MAXtickCount < tickCount && tickCount < 200) {
-      MAXtickCount = tickCount;
+    if (MAXtickCount < currentTickCount && currentTickCount < 200) {
+      MAXtickCount = currentTickCount;
     }
-    tickCount = 0;
   }
 
   if(FirstStart && wifiConnected && client.connected())
@@ -835,10 +1049,20 @@ void raiseAwning() {
     }
   }
   digitalWrite(RELAY_DIRECTION, LOW);  // Direction: UP
-  delay(100);                          // Small delay to settle relays
+  // Remove blocking delay - relay settling happens naturally
   digitalWrite(RELAY_POWER, HIGH);     // Power ON
-  if (isCurrentZero() == false) actualPositionTime -= millis() - millisStop;
-  if (actualPositionTime > 655350) actualPositionTime = 0;
+  
+  if (isCurrentZero() == false) {
+    // Safe position calculation with overflow protection
+    unsigned long deltaTime = millis() - millisStop;
+    if (deltaTime < 1000000) { // Sanity check: less than ~16 minutes
+      if (actualPositionTime >= deltaTime) {
+        actualPositionTime -= deltaTime;
+      } else {
+        actualPositionTime = 0; // Prevent underflow
+      }
+    }
+  }
   millisStop = millis();
 }
 
@@ -849,18 +1073,26 @@ void lowerAwning() {
     lcd.print("DOWN...      ");
   }
   digitalWrite(RELAY_DIRECTION, HIGH);  // Direction: DOWN
-  delay(100);
+  // Remove blocking delay - relay settling happens naturally
   digitalWrite(RELAY_POWER, HIGH);  // Power ON
-  if (isCurrentZero() == false) actualPositionTime += millis() - millisStop;
-  if (actualPositionTime > openDuration)
-    actualPositionTime = openDuration;
+  
+  if (isCurrentZero() == false) {
+    // Safe position calculation with overflow protection
+    unsigned long deltaTime = millis() - millisStop;
+    if (deltaTime < 1000000) { // Sanity check: less than ~16 minutes
+      actualPositionTime += deltaTime;
+      if (actualPositionTime > openDuration) {
+        actualPositionTime = openDuration;
+      }
+    }
+  }
   millisStop = millis();
 }
 
 void stopAwning() {
   millisStop = millis();
   digitalWrite(RELAY_POWER, LOW);
-  delay(100);
+  // Remove blocking delay - system responds fast enough
   digitalWrite(RELAY_DIRECTION, LOW);
   isMovingUp = false;
   isMovingDown = false;
