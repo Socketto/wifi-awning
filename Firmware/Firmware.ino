@@ -43,7 +43,7 @@ bool ReconnectionSuccess = true;
 
 WiFiClient espClient;
 PubSubClient client(espClient);
-LiquidCrystal_I2C lcd(0x27, 16, 4);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 // Pin configuration
 const int PIN_UP = 34;
@@ -81,11 +81,7 @@ enum LearningState {
 LearningState LearningStateMachine = LEARNING_IDLE;
 
 // Wind sensor parameters
-#ifndef TestBoard
 volatile unsigned int tickCount = 256;
-#else
-volatile unsigned int tickCount = 0;
-#endif
 volatile unsigned int MAXtickCount = 0;
 unsigned long lastWindCheck = 0;
 const unsigned long WIND_CHECK_INTERVAL = 3000;
@@ -170,6 +166,7 @@ void IRAM_ATTR windSensorISR() {
 }
 
 bool first_read_time = true;
+bool ntp_configured = false;
 // Safe millis() overflow detection and handling
 void checkMillisOverflow() {
   if (currentMillis < previousMillis) {
@@ -180,6 +177,11 @@ void checkMillisOverflow() {
 }
 
 void CheckLocalTime() {
+  // Only check time if WiFi is connected to prevent blocking
+  if (!wifiConnected) {
+    return;
+  }
+  
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo)) {
     Serial.println("Failed to obtain time");
@@ -409,12 +411,12 @@ void reconnect() {
 
 int readCurrent() {
   int raw = analogRead(CURRENT_SENSOR_PIN);
-  if (LCDPresent) {
+/*  if (LCDPresent) {
     lcd.setCursor(0, 3);
     lcd.print("                ");
     lcd.setCursor(0, 3);
     lcd.print(raw);
-  }
+  }*/
   return raw;
 }
 
@@ -501,8 +503,9 @@ void setup() {
     lcd.clear();
   }
    
-  configTzTime(timezone, ntpServer);
-  CheckLocalTime();
+  // NTP configuration will be done after WiFi connection in loop()
+  // configTzTime(timezone, ntpServer);  // MOVED TO AFTER WIFI CONNECTION
+  // CheckLocalTime();                   // MOVED TO AFTER WIFI CONNECTION
 }
 
 void loop() {
@@ -594,6 +597,14 @@ void loop() {
         wifiRetryCount = 0;
         // Reset MQTT retry counter as well since WiFi is back
         mqttRetryCount = 0;
+        
+        // Configure NTP now that WiFi is connected
+        if (!ntp_configured) {
+          configTzTime(timezone, ntpServer);
+          ntp_configured = true;
+          Serial.println("NTP configured after WiFi connection");
+        }
+        
         sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"WiFi reconnected after %u retries\"}", wifiRetryCount);
         if (client.connected()) client.publish(mqtt_topic_log, TempString);
       }
