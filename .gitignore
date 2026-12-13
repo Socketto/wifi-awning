@@ -1,4 +1,12 @@
+Firmware/*.cpp
+Firmware/build/
+Firmware/*.bin
+Firmware/*.elf
 Firmware/Credentials.ino
 Firmware/Credentials.h
 Board/test-end-a_enh/test-end-a-backups
 Board/test-end-a-12/test-end-a-backups
+tools/.cache/
+.venv/
+__pycache__/
+*.py[cod]

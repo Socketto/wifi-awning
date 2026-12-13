@@ -4,6 +4,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include <esp_ota_ops.h>
 #include "Credentials.h"
 #include "time.h"
 #include "esp_task_wdt.h"
@@ -167,6 +168,28 @@ void IRAM_ATTR windSensorISR() {
 
 bool first_read_time = true;
 bool ntp_configured = false;
+
+void confirmOtaImageIfPending() {
+  const esp_partition_t* runningPartition = esp_ota_get_running_partition();
+  if (runningPartition == nullptr) {
+    Serial.println("Unable to identify running OTA partition");
+    return;
+  }
+  esp_ota_img_states_t imageState;
+  esp_err_t result = esp_ota_get_state_partition(runningPartition, &imageState);
+
+  if (result == ESP_OK && imageState == ESP_OTA_IMG_PENDING_VERIFY) {
+    result = esp_ota_mark_app_valid_cancel_rollback();
+    if (result == ESP_OK) {
+      Serial.println("OTA image confirmed; rollback cancelled");
+    } else {
+      Serial.printf("OTA image confirmation failed: %s\n", esp_err_to_name(result));
+    }
+  } else if (result != ESP_OK && result != ESP_ERR_NOT_SUPPORTED) {
+    Serial.printf("Unable to read OTA image state: %s\n", esp_err_to_name(result));
+  }
+}
+
 // Safe millis() overflow detection and handling
 void checkMillisOverflow() {
   if (currentMillis < previousMillis) {
@@ -177,13 +200,20 @@ void checkMillisOverflow() {
 }
 
 void CheckLocalTime() {
+  static unsigned long lastLocalTimeCheck = 0;
+  unsigned long now = millis();
+  if (now - lastLocalTimeCheck < 1000) {
+    return;
+  }
+  lastLocalTimeCheck = now;
+
   // Only check time if WiFi is connected to prevent blocking
   if (!wifiConnected) {
     return;
   }
   
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
+  if (!getLocalTime(&timeinfo, 20)) {
     Serial.println("Failed to obtain time");
     return;
   } else {
@@ -477,6 +507,7 @@ void setup() {
   Serial.println(LCDPresent);
   Serial.println("");
   setup_wifi();
+  otaWebBegin();
   prefs.begin("awn", true);
   client.setServer(mqtt_server, 1883);
   client.setBufferSize(2048);
@@ -506,10 +537,12 @@ void setup() {
   // NTP configuration will be done after WiFi connection in loop()
   // configTzTime(timezone, ntpServer);  // MOVED TO AFTER WIFI CONNECTION
   // CheckLocalTime();                   // MOVED TO AFTER WIFI CONNECTION
+  confirmOtaImageIfPending();
 }
 
 void loop() {
   esp_task_wdt_reset();
+  otaWebHandleClient();
   currentMillis = millis();
   checkMillisOverflow();
   
@@ -519,7 +552,7 @@ void loop() {
   portEXIT_CRITICAL(&sharedVarMux);
   
   CheckLocalTime();
-  if (ActualCurrent > (currentRun + (currentRun - currentNormal))) {
+  if (currentRun > currentNormal && ActualCurrent > (currentRun + (currentRun - currentNormal))) {
     AlarmConsuption = true;
   }
 
@@ -597,6 +630,8 @@ void loop() {
         wifiRetryCount = 0;
         // Reset MQTT retry counter as well since WiFi is back
         mqttRetryCount = 0;
+        Serial.print("OTA URL: http://");
+        Serial.println(WiFi.localIP());
         
         // Configure NTP now that WiFi is connected
         if (!ntp_configured) {
@@ -649,6 +684,46 @@ void loop() {
         lastLogTime = currentMillis;
       }
     }
+  }
+
+  if (currentMillis - lastWindCheck >= WIND_CHECK_INTERVAL) {
+    lastWindCheck = currentMillis;
+
+    unsigned int currentTickCount;
+    portENTER_CRITICAL(&timerMux);
+    currentTickCount = tickCount;
+    tickCount = 0;
+    portEXIT_CRITICAL(&timerMux);
+
+    Serial.print("Wind tick/s: ");
+    Serial.println(currentTickCount);
+    if (LCDPresent) {
+      lcd.setCursor(0, 0);
+      lcd.print("Wind tick:      ");
+      lcd.setCursor(11, 0);
+      lcd.print(currentTickCount);
+    }
+
+    if (currentTickCount >= WIND_TICK_THRESHOLD && !windAlarmActive) {
+      windAlarmActive = true;
+      alarmStartTime = currentMillis;
+      retractAwningDueToAlarm();
+      if (wifiConnected && client.connected()) {
+        sprintf(TempString, "{\"wind\": %u , \"state\": \"WIND ALARM\"}", currentTickCount);
+        client.publish(mqtt_topic_alarm, TempString);
+        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"WIND ALARM %u\"}", currentTickCount);
+        client.publish(mqtt_topic_log, TempString);
+      }
+    }
+    if (MAXtickCount < currentTickCount && currentTickCount < 200) {
+      MAXtickCount = currentTickCount;
+    }
+  }
+
+  if (windAlarmActive && LearningStateMachine != LEARNING_IDLE) {
+    LearningStateMachine = LEARNING_IDLE;
+    learningStepInProgress = false;
+    stopAwning();
   }
 
   if (LearningStateMachine != LEARNING_IDLE) {
@@ -704,7 +779,15 @@ void loop() {
               break;
             case 5: // Read normal current and conclude
               currentNormal = readCurrent();
-              CURRENT_THRESHOLD = currentNormal + ((currentRun - currentNormal) / 2);
+              if (currentRun > currentNormal) {
+                CURRENT_THRESHOLD = currentNormal + ((currentRun - currentNormal) / 2);
+              } else {
+                CURRENT_THRESHOLD = 0;
+                useCurrent = 0;
+                prefs.begin("awn", false);
+                prefs.putULong("useCurrent", 0);
+                prefs.end();
+              }
               LearningStateMachine = LEARNING_WAIT_OPEN_INIT;
               client.publish(mqtt_topic_learn, "LEARNING_WAIT_OPEN_INIT");
               sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"Learn status: LEARNING_WAIT_OPEN_INIT\"}");
@@ -894,6 +977,7 @@ void loop() {
             prefs.putULong("currentRun", currentRun);
             prefs.end();
         }
+        break;
       default:
         LearningStateMachine = LEARNING_IDLE;
         break;
@@ -920,42 +1004,6 @@ void loop() {
       digitalWrite(GREEN_LED, ledState);
       digitalWrite(RED_LED, LOW);
       lastBlinkTime = currentMillis;
-    }
-  }
-
-  // --- Wind check with thread-safe access ---
-  if (currentMillis - lastWindCheck >= WIND_CHECK_INTERVAL) {
-    lastWindCheck = currentMillis;
-
-    // Thread-safe access to tickCount
-    unsigned int currentTickCount;
-    portENTER_CRITICAL(&timerMux);
-    currentTickCount = tickCount;
-    tickCount = 0; // Reset counter safely
-    portEXIT_CRITICAL(&timerMux);
-
-    Serial.print("Wind tick/s: ");
-    Serial.println(currentTickCount);
-    if (LCDPresent) {
-      lcd.setCursor(0, 0);
-      lcd.print("Wind tick:      ");
-      lcd.setCursor(11, 0);
-      lcd.print(currentTickCount);
-    }
-
-    if (currentTickCount >= WIND_TICK_THRESHOLD && !windAlarmActive) {
-      windAlarmActive = true;
-      alarmStartTime = currentMillis;
-      retractAwningDueToAlarm();
-      if (wifiConnected && client.connected()) {
-        sprintf(TempString, "{\"wind\": %u , \"state\": \"WIND ALARM\"}", currentTickCount);
-        client.publish(mqtt_topic_alarm, TempString);
-        sprintf(TempString, "{\"sender\": \"Awning1__\" , \"message\": \"WIND ALARM %u\"}", currentTickCount);
-        client.publish(mqtt_topic_log, TempString);
-      }
-    }
-    if (MAXtickCount < currentTickCount && currentTickCount < 200) {
-      MAXtickCount = currentTickCount;
     }
   }
 
@@ -1061,9 +1109,12 @@ void raiseAwning() {
       lcd.print("UP...       ");
     }
   }
+  if (digitalRead(RELAY_POWER) == HIGH && digitalRead(RELAY_DIRECTION) != LOW) {
+    digitalWrite(RELAY_POWER, LOW);
+    delay(50);
+  }
   digitalWrite(RELAY_DIRECTION, LOW);  // Direction: UP
   delay(50);
-  // Remove blocking delay - relay settling happens naturally
   digitalWrite(RELAY_POWER, HIGH);     // Power ON
   
   if (isCurrentZero() == false) {
@@ -1086,9 +1137,12 @@ void lowerAwning() {
     lcd.setCursor(0, 1);
     lcd.print("DOWN...      ");
   }
+  if (digitalRead(RELAY_POWER) == HIGH && digitalRead(RELAY_DIRECTION) != HIGH) {
+    digitalWrite(RELAY_POWER, LOW);
+    delay(50);
+  }
   digitalWrite(RELAY_DIRECTION, HIGH);  // Direction: DOWN
   delay(50);
-  // Remove blocking delay - relay settling happens naturally
   digitalWrite(RELAY_POWER, HIGH);  // Power ON
   
   if (isCurrentZero() == false) {
@@ -1128,9 +1182,11 @@ void retractAwningDueToAlarm() {
 }
 
 void startLearning() {
+  if (windAlarmActive) return;
   LearningStateMachine = LEARNING_INIT;
 }
 void startLearning2() {
+  if (windAlarmActive) return;
   LearningStateMachine = LEARNING2_INIT;
 }
 

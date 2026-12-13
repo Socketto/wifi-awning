@@ -231,7 +231,16 @@ const char* mqtt_user_chars = "utente_mqtt";
 const char* mqtt_Password_chars = "password_mqtt";
 ```
 
-### 2. Parametri Temporizzazione
+### 2. Aggiornamento firmware via web (OTA)
+1. In `OTAWeb.ino`, sostituire `OTA_WEB_PASSWORD` con una password lunga e non riutilizzata. `Credentials.h` non va modificato.
+2. Compilare e caricare lo sketch via USB almeno una volta. Per farlo da un altro PC, installare Python 3 e copiare localmente `Firmware/Credentials.h` da una copia sicura; il file non è versionato.
+3. Eseguire `tools/ota_upload.bat <IP-ESP32>`. Al primo avvio lo script scarica Arduino CLI e installa le versioni fissate del core ESP32 e delle librerie, poi compila e carica il firmware. La password OTA viene richiesta senza mostrarla a schermo.
+4. Per compilare senza caricare, eseguire `tools/ota_upload.bat --build-only`. Il binario viene creato in `Firmware/build/`, esclusa da Git.
+5. Su un altro PC che non contiene i sorgenti locali, copiare il `.bin` in modo sicuro e usare `tools/ota_upload.bat <IP-ESP32> --image <percorso-file.bin>`; non serve copiare `Credentials.h` su quel PC.
+
+L'upload viene rifiutato se il motore è alimentato, l'apprendimento è attivo o è attivo un allarme. Al primo avvio dell'immagine aggiornata il firmware la conferma tramite ESP-IDF, annullando il rollback automatico. Il pannello usa HTTP senza TLS: usarlo solo su una rete locale fidata e non esporre la porta 80 a Internet.
+
+### 3. Parametri Temporizzazione
 ```cpp
 AUTO_CLOSE_HOUR = 19      // Ora chiusura automatica
 AUTO_CLOSE_MINUTE = 30    // Minuto chiusura automatica
@@ -239,14 +248,14 @@ WIND_CHECK_INTERVAL = 3000    // Intervallo controllo vento (ms)
 WIND_TICK_THRESHOLD = 40      // Soglia allarme vento
 ```
 
-### 3. Soglie Sensori
+### 4. Soglie Sensori
 ```cpp
 CURRENT_THRESHOLD = 820       // Soglia rilevamento corrente
 CURRENT_ZERO_DELAY = 500     // Ritardo conferma corrente zero
 MAX_RETRY_DELAY = 30000      // Massimo ritardo riconnessione
 ```
 
-### 4. Calibrazione Iniziale
+### 5. Calibrazione Iniziale
 
 #### Prima Installazione
 1. **Collegamento hardware**: Verificare tutti i collegamenti
