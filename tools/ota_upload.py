@@ -7,7 +7,6 @@ import argparse
 import base64
 import getpass
 import os
-import re
 import subprocess
 import sys
 import urllib.error
@@ -19,7 +18,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIRMWARE_DIR = ROOT / "Firmware"
-CREDENTIALS_FILE = FIRMWARE_DIR / "Credentials.h"
 BUILD_DIR = FIRMWARE_DIR / "build"
 CACHE_DIR = ROOT / "tools" / ".cache"
 CLI_VERSION = "1.6.0"
@@ -27,9 +25,6 @@ ESP32_CORE_VERSION = "3.3.5"
 ESP32_PACKAGE_INDEX = "https://espressif.github.io/arduino-esp32/package_esp32_index.json"
 FQBN = "esp32:esp32:esp32"
 LIBRARIES = ("LiquidCrystal_I2C@2.0.0", "PubSubClient@2.8")
-OTA_PASSWORD_PLACEHOLDER = "SOSTITUIRE_CON_PASSWORD_LUNGA"
-
-
 def run(command: list[str], env: dict[str, str]) -> None:
     print("\n> " + subprocess.list2cmdline(command), flush=True)
     subprocess.run(command, cwd=ROOT, env=env, check=True)
@@ -76,12 +71,6 @@ def arduino_environment() -> tuple[Path, dict[str, str]]:
 
 
 def build_firmware() -> Path:
-    if not CREDENTIALS_FILE.is_file():
-        raise RuntimeError(
-            "Manca Firmware/Credentials.h. Copialo localmente da una copia sicura; "
-            "il file non viene incluso negli script né versionato."
-        )
-
     cli, env = arduino_environment()
     run(
         [str(cli), "core", "update-index", "--additional-urls", ESP32_PACKAGE_INDEX],
@@ -173,14 +162,6 @@ def main() -> int:
     host = None
     password = None
     if not args.build_only and not args.image:
-        ota_source = (FIRMWARE_DIR / "OTAWeb.ino").read_text(encoding="utf-8")
-        password_match = re.search(
-            r'^\s*static const char\*\s*OTA_WEB_PASSWORD\s*=\s*"([^"]*)";',
-            ota_source,
-            re.MULTILINE,
-        )
-        if not password_match or password_match.group(1) == OTA_PASSWORD_PLACEHOLDER:
-            parser.error("Sostituisci OTA_WEB_PASSWORD in Firmware/OTAWeb.ino prima del deploy")
         host = args.ip or input("IP dell'ESP32: ").strip()
         if not host:
             parser.error("IP dell'ESP32 obbligatorio")

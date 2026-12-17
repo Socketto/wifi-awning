@@ -5,7 +5,6 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <esp_ota_ops.h>
-#include "Credentials.h"
 #include "time.h"
 #include "esp_task_wdt.h"
 
@@ -15,8 +14,17 @@ const char* timezone = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = 3600;
 const int daylightOffset_sec = 3600;
+String networkSsid;
+String networkPassword;
+String mqttServer;
+String mqttUser;
+String mqttPassword;
+String webPassword;
+bool credentialsConfigured = false;
 bool readingDOWN = false;
 bool readingUP = false;
+
+bool loadNetworkSettings();
 
 #ifndef TestBoard
 // --- WiFi & MQTT Configuration ---
@@ -261,17 +269,26 @@ int rssi_to_percentage(int rssi) {
 }
 
 void setup_wifi() {
-  Serial.println("WiFi...");
-  Serial.println(personalSSID);
-  // Don't print password for security
 #ifndef TestBoard
   WiFi.hostname("Esp32Awning1");
 #else
   WiFi.hostname("Esp32AwningTest");
 #endif
-  WiFi.begin(personalSSID, personalSSIDPWD);
+  if (!credentialsConfigured) {
+    WiFi.mode(WIFI_AP);
+    if (!WiFi.softAP("Awning-Setup", "TendaSetup2026")) {
+      Serial.println("Impossibile avviare l'access point di configurazione");
+      return;
+    }
+    Serial.print("Configurazione iniziale disponibile su http://");
+    Serial.println(WiFi.softAPIP());
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(networkSsid.c_str(), networkPassword.c_str());
   WiFi.setAutoReconnect(true);
-  WiFi.persistent(true);
+  WiFi.persistent(false);
   Serial.println("Connecting to WiFi...");
   // Reset retry counters on new connection attempt
   wifiRetryCount = 0;
@@ -386,16 +403,20 @@ unsigned long calculateBackoffDelay(unsigned long retryCount, unsigned long base
 }
 
 bool attemptMqttConnection() {
-  client.setServer(mqtt_server, 1883);
+  client.setServer(mqttServer.c_str(), 1883);
   client.setBufferSize(2048);
   client.setCallback(callback);
   
 #ifndef TestBoard
   String clientId = "ESP32_Awning_" + String(random(0xffff), HEX);
-  bool connected = client.connect(clientId.c_str(), mqtt_user_chars, mqtt_Password_chars);
+  bool connected = mqttUser.length() == 0 && mqttPassword.length() == 0
+                       ? client.connect(clientId.c_str())
+                       : client.connect(clientId.c_str(), mqttUser.c_str(), mqttPassword.c_str());
 #else
   String clientId = "ESP32_AwningTest_" + String(random(0xffff), HEX);
-  bool connected = client.connect(clientId.c_str(), mqtt_user_chars, mqtt_Password_chars);
+  bool connected = mqttUser.length() == 0 && mqttPassword.length() == 0
+                       ? client.connect(clientId.c_str())
+                       : client.connect(clientId.c_str(), mqttUser.c_str(), mqttPassword.c_str());
 #endif
 
   if (connected) {
@@ -506,10 +527,11 @@ void setup() {
   Serial.print("LCD ");
   Serial.println(LCDPresent);
   Serial.println("");
+  credentialsConfigured = loadNetworkSettings();
   setup_wifi();
   otaWebBegin();
   prefs.begin("awn", true);
-  client.setServer(mqtt_server, 1883);
+  if (credentialsConfigured) client.setServer(mqttServer.c_str(), 1883);
   client.setBufferSize(2048);
   client.setCallback(callback);
 
@@ -584,7 +606,7 @@ void loop() {
   }
 
   // --- Enhanced WiFi management with exponential backoff ---
-  if (currentMillis - lastWifiCheck >= 30000) {
+  if (credentialsConfigured && currentMillis - lastWifiCheck >= 30000) {
     lastWifiCheck = currentMillis;
 
     if (WiFi.status() != WL_CONNECTED) {
